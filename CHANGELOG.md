@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/thgilciffart/pi-subagents/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* optimize sidebar animations, persist panel width, and share sidebar dock ([328c89a](https://github.com/thgilciffart/pi-subagents/commit/328c89a7949c3304ebbacc7cc6e799cd006842c3))
+
 ## [0.2.0](https://github.com/thgilciffart/pi-subagents/compare/v0.1.2...v0.2.0) (2026-12-25)
 
 
