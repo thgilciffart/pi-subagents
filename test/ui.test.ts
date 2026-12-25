@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -7,16 +7,22 @@ import {
 	type Component,
 	type Focusable,
 	isViewportTUI,
+	stripTerminalSequences,
 	type TUI,
 	type TuiMouseEvent,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { loadSidebarWidth, saveSidebarWidth } from "../src/config.ts";
 import { SubagentCoordinator } from "../src/coordinator.ts";
 import {
 	canMountLeftSidebar,
 	type LeftSplitGeometry,
 	LeftSplitRoot,
+	SIDEBAR_DOCK_SYMBOL,
+	type SidebarDockPeer,
+	type SidebarDockRegistry,
 	SubagentsSidebar,
 	SubagentsSidebarController,
 } from "../src/sidebar.ts";
@@ -30,6 +36,7 @@ import {
 import {
 	buildNativeMarkdownTheme,
 	renderPiSessionMessages,
+	SpinnerTicker,
 	SubagentViewerComponent,
 	SubagentWidgetComponent,
 } from "../src/ui.ts";
@@ -285,6 +292,7 @@ function createSidebarFixture(prefix: string) {
 	};
 	const coordinator = new SubagentCoordinator({
 		store,
+		agentDir: dir,
 		config: { maxConcurrency: 8, maxDepth: 2 },
 		getRootContext: () => undefined,
 		registerNestedTools: () => {},
@@ -473,7 +481,9 @@ function makeMockViewportTui(base: Component, initialFocus: Component | null, co
 	};
 	return {
 		tui: viewport as unknown as TUI & {
+			[SIDEBAR_DOCK_SYMBOL]?: SidebarDockRegistry;
 			layoutRoot: Component | undefined;
+			setLayoutRoot: (component: Component) => void;
 			resolveFakeCursors: (lines: string[]) => string[];
 		},
 		originalResolveFakeCursors,
@@ -967,5 +977,266 @@ describe("SubagentsSidebar and SubagentsSidebarController", () => {
 		controller.dispose();
 		expect(tui.resolveFakeCursors([overlayLine])[0]).toBe(overlayLine);
 		expect(downstreamWrapper).toHaveBeenCalledTimes(1);
+	});
+});
+
+function makeDockFixture() {
+	const fixture = createSidebarFixture("pi-sidebar-dock-");
+	const chat = {
+		focused: true,
+		handleInput() {},
+		render: mock((width: number) => ["C".repeat(width)]),
+		invalidate() {},
+	};
+	const viewport = makeMockViewportTui(chat, chat);
+	const { tui } = viewport;
+	const dock: SidebarDockRegistry = {};
+	tui[SIDEBAR_DOCK_SYMBOL] = dock;
+	const controller = () => new SubagentsSidebarController({
+		tui,
+		theme: plainTheme,
+		coordinator: fixture.coordinator,
+		rootOwner: fixture.rootOwner,
+		getContext: () => undefined,
+		getSessionName: () => "Main",
+	});
+	const render = () => {
+		const frame = renderLayoutFrame(tui.layoutRoot!, tui.terminal.columns, tui.terminal.rows, tui.requestRender);
+		tui.resolveFakeCursors(frame.lines);
+		return frame;
+	};
+	const sidebar = () => {
+		const component = dock.left?.sidebarComponent();
+		if (!(component instanceof SubagentsSidebar)) throw new Error("Expected an open sidebar");
+		return component;
+	};
+	return { ...fixture, ...viewport, dock, chat, controller, render, sidebar };
+}
+
+describe("Agent sidebar layout and cadence", () => {
+	it("slides a fixed transcript past the left edge and reflows chat only at the endpoints", async () => {
+		const fixture = makeDockFixture();
+		const { chat, dock, render } = fixture;
+		const rec = makeCompletedRecord(fixture, "sa-1", 1000);
+		fixture.store.put(rec);
+		writeRichTranscript(fixture, rec.id, "Read the report", "A **wide** line with 表格 and more text.");
+		const controller = fixture.controller();
+		let clock = 0;
+		const time = spyOn(performance, "now").mockImplementation(() => clock);
+		try {
+			controller.open();
+			const sidebar = fixture.sidebar();
+			sidebar.openSubagentTab(rec.id);
+			const full = sidebar.render(36).map(stripTerminalSequences);
+			const checkSlide = () => {
+				const frame = render();
+				const width = dock.left!.visibleCols();
+				const lines = frame.renderCache.get(sidebar)!.get(width)!;
+				expect(lines.every((line) => visibleWidth(line) === width && stripTerminalSequences(line).endsWith("│"))).toBe(true);
+				expect(stripTerminalSequences(lines[0])).toBe(full[0].slice(-width));
+				expect(dock.left!.reservedCols()).toBe(36);
+				expect(chat.render).toHaveBeenLastCalledWith(100);
+			};
+			checkSlide();
+			clock = 30;
+			await waitFor(() => dock.left!.visibleCols() > 2);
+			expect(dock.left!.visibleCols()).toBeLessThan(36);
+			checkSlide();
+			clock = 120;
+			await waitFor(() => dock.left!.baseWidth?.() === 64);
+			render();
+			expect(chat.render).toHaveBeenLastCalledWith(64);
+
+			controller.close();
+			clock = 320;
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			expect(dock.left!.visibleCols()).toBe(36);
+			checkSlide();
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			clock = 360;
+			await waitFor(() => dock.left!.visibleCols() < 36);
+			checkSlide();
+			clock = 450;
+			await waitFor(() => !controller.isOpen);
+			expect(new Set(chat.render.mock.calls.map(([width]) => width))).toEqual(new Set([100, 64]));
+		} finally {
+			time.mockRestore();
+			controller.dispose();
+		}
+	});
+
+	it("resizes fast chats live, defers costly reflows until rest or release, and restores width on restart", async () => {
+		const { dir, dock, controller, sidebar, render } = makeDockFixture();
+		const config = join(dir, "subagents.json");
+		writeFileSync(config, JSON.stringify({ maxDepth: 3, extra: "kept" }));
+		const first = controller();
+		first.open();
+		const panel = sidebar();
+		const mouse = (type: TuiMouseEvent["type"], x: number) => panel.handleMouse(makeMouseEvent({ type, x }));
+		render();
+		mouse("press", 1);
+		mouse("drag", 44);
+		expect(dock.left!.visibleCols()).toBe(45);
+		expect(dock.left!.baseWidth?.()).toBe(55);
+		const time = spyOn(performance, "now").mockReturnValueOnce(100).mockReturnValue(125);
+		try {
+			render();
+		} finally {
+			time.mockRestore();
+		}
+		mouse("drag", 51);
+		expect(dock.left!.visibleCols()).toBe(52);
+		expect(dock.left!.baseWidth?.()).toBe(55);
+		await waitFor(() => dock.left!.baseWidth?.() === 48);
+		mouse("drag", 57);
+		expect(dock.left!.baseWidth?.()).toBe(48);
+		expect(loadSidebarWidth(dir)).toBeUndefined();
+		mouse("release", 57);
+		expect(dock.left!.baseWidth?.()).toBe(42);
+		expect(JSON.parse(readFileSync(config, "utf8"))).toEqual({ maxDepth: 3, extra: "kept", sidebarWidth: 0.58 });
+		first.dispose();
+
+		const next = controller();
+		next.open();
+		expect(dock.left!.reservedCols()).toBe(58);
+		sidebar().handleInput("+");
+		expect(loadSidebarWidth(dir)).toBe(0.62);
+		sidebar().handleInput("-");
+		expect(loadSidebarWidth(dir)).toBe(0.58);
+		next.dispose();
+		saveSidebarWidth(0.3336, dir);
+		expect(loadSidebarWidth(dir)).toBe(0.334);
+		saveSidebarWidth(1, dir);
+		expect(loadSidebarWidth(dir)).toBe(0.72);
+		saveSidebarWidth(0, dir);
+		saveSidebarWidth(NaN, dir);
+		expect(loadSidebarWidth(dir)).toBe(0.2);
+		writeFileSync(config, "invalid");
+		saveSidebarWidth(0.5, dir);
+		expect(readFileSync(config, "utf8")).toBe("invalid");
+	});
+
+	for (const rightFirst of [true, false]) {
+		it(`shares width, focus, hover, and dimming when the ${rightFirst ? "right" : "left"} pane opens first`, async () => {
+			const { tui, dock, getFocused, chat, controller, sidebar, render } = makeDockFixture();
+			const left = controller();
+			const rightPane = { focused: false, handleInput() {}, render: (width: number) => ["R".repeat(width)], invalidate() {} };
+			let rightCols = 30;
+			const outer = {
+				children: [chat as Component, rightPane],
+				render: () => [],
+				invalidate() {},
+				[Symbol.for("@earendil-works/pi-tui/layout-node")]() {
+					return {
+						type: "hstack", gap: 0, align: "stretch",
+						entries: [
+							{ component: this.children[0], basis: 100 - rightCols },
+							{ component: rightPane, basis: rightCols },
+						],
+					};
+				},
+			};
+			const right: SidebarDockPeer = {
+				side: "right",
+				visibleCols: () => rightCols,
+				reservedCols: () => rightCols,
+				baseWidth: () => 100 - rightCols,
+				isFocused: () => rightPane.focused,
+				isOpen: () => true,
+				sidebarComponent: () => rightPane,
+				splitRoot: () => outer,
+				getBase: () => outer.children[0],
+				setBase: mock((base) => { outer.children[0] = base; }),
+				onPeerChange: mock(() => {}),
+				clearHover: mock(() => true),
+			};
+			if (!rightFirst) left.open();
+			outer.children[0] = tui.layoutRoot!;
+			tui.setLayoutRoot(outer);
+			dock.right = right;
+			dock.left?.onPeerChange();
+			tui.setFocus(rightPane);
+			left.open();
+			expect(Symbol.keyFor(SIDEBAR_DOCK_SYMBOL)).toBe("pi-plugins:sidebar-dock:v1");
+			expect(tui.layoutRoot).toBe(outer);
+			const split = outer.children[0];
+			if (!(split instanceof LeftSplitRoot)) throw new Error("Expected nested left split");
+			if (rightFirst) expect(right.setBase).toHaveBeenCalledWith(split);
+			expect(dock.left!.splitRoot()).toBe(split);
+			const panel = sidebar();
+			render();
+			expect(chat.render.mock.calls.every(([width]) => width === 70)).toBe(true);
+			await waitFor(() => dock.left!.baseWidth?.() === 34);
+			render();
+			expect(chat.render).toHaveBeenLastCalledWith(34);
+			panel.handleMouse(makeMouseEvent({ type: "move", x: 5 }));
+			expect(right.clearHover).toHaveBeenCalled();
+			split.handleMouse(makeMouseEvent({ type: "press", x: 70 }));
+			expect(getFocused()).toBe(panel);
+			split.handleMouse(makeMouseEvent({ type: "press", x: 69 }));
+			expect(getFocused()).toBe(chat);
+			left.open();
+			panel.handleMouse(makeMouseEvent({ type: "press", x: 35 }));
+			panel.handleMouse(makeMouseEvent({ type: "drag", x: 90 }));
+			panel.handleMouse(makeMouseEvent({ type: "release", x: 90 }));
+			expect(dock.left!.visibleCols()).toBe(50);
+			expect(dock.left!.baseWidth?.()).toBe(20);
+			rightCols = 45;
+			dock.left!.onPeerChange();
+			expect(dock.left!.visibleCols()).toBe(35);
+			expect(dock.left!.baseWidth?.()).toBe(20);
+			const row = "L".repeat(35) + "C".repeat(20) + "R".repeat(45);
+			renderLayoutFrame(outer, 100, 24, tui.requestRender);
+			const dimmed = tui.resolveFakeCursors([row])[0];
+			expect(dimmed).toContain("L".repeat(35) + "\x1b[0m\x1b[2m" + "C".repeat(20) + "\x1b[22m");
+			expect(dimmed.endsWith("R".repeat(45))).toBe(true);
+			expect(visibleWidth(dimmed)).toBe(100);
+			if (rightFirst) {
+				tui.setFocus(rightPane);
+				left.dispose();
+				expect(getFocused()).toBe(rightPane);
+				expect(tui.layoutRoot).toBe(outer);
+				expect(right.getBase?.()).toBe(chat);
+				expect(dock.right).toBe(right);
+				expect(right.onPeerChange).toHaveBeenCalled();
+			} else {
+				dock.right = undefined;
+				tui.setLayoutRoot(split);
+				dock.left!.onPeerChange();
+				expect(dock.left!.visibleCols()).toBe(50);
+				expect(dock.left!.baseWidth?.()).toBe(50);
+				left.dispose();
+				expect(tui.layoutRoot).toBe(chat);
+			}
+			expect(dock.left).toBeUndefined();
+		});
+	}
+
+	it("changes the ticker interval with the visible tab and stops it on a finished transcript", () => {
+		const fixture = createSidebarFixture("pi-sidebar-timer-");
+		const running = makeRunningRecord(fixture, "sa-1", 1000);
+		const done = makeCompletedRecord(fixture, "sa-2", 1000);
+		const waiting = { ...makeRunningRecord(fixture, "sa-3", 1000), status: "waiting" as const };
+		fixture.store.put(waiting);
+		fixture.store.put(done);
+		const sync = spyOn(SpinnerTicker.prototype, "sync");
+		const { sidebar } = makeSidebar(fixture);
+		try {
+			expect(sync).toHaveBeenLastCalledWith(true, 1000);
+			fixture.store.put(running);
+			sidebar.openSubagentTab(running.id);
+			expect(sync).toHaveBeenLastCalledWith(true, 120);
+			sidebar.openSubagentTab(done.id);
+			expect(sync.mock.calls.at(-1)?.[0]).toBe(false);
+			sidebar.openSubagentTab(waiting.id);
+			expect(sync).toHaveBeenLastCalledWith(true, 1000);
+			sidebar.closeTab();
+			expect(sync.mock.calls.at(-1)?.[0]).toBe(false);
+			sidebar.showList();
+			expect(sync).toHaveBeenLastCalledWith(true, 120);
+		} finally {
+			sidebar.dispose();
+			sync.mockRestore();
+		}
 	});
 });

@@ -7,6 +7,8 @@ import type { SubagentsConfig } from "./types.ts";
 
 export const MAX_CONCURRENCY_LIMIT = 64;
 export const MAX_DEPTH_LIMIT = 8;
+export const MIN_WIDTH_RATIO = 0.2;
+export const MAX_WIDTH_RATIO = 0.72;
 
 export const DEFAULT_CONFIG: SubagentsConfig = {
 	maxConcurrency: 8,
@@ -19,6 +21,7 @@ const ConfigFileSchema = Type.Object(
 	{
 		maxConcurrency: Type.Optional(Type.Unknown()),
 		maxDepth: Type.Optional(Type.Unknown()),
+		sidebarWidth: Type.Optional(Type.Unknown()),
 	},
 	{ additionalProperties: true },
 );
@@ -86,6 +89,28 @@ export function getConfigPath(options: {
 	return options.scope === "project"
 		? join(options.cwd, ".pi", "subagents.json")
 		: join(agentDir, "subagents.json");
+}
+
+function parseSidebarWidth(value: unknown): number | undefined {
+	if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+	return Math.round(Math.max(MIN_WIDTH_RATIO, Math.min(MAX_WIDTH_RATIO, value)) * 1000) / 1000;
+}
+
+export function loadSidebarWidth(agentDir = getAgentDir()): number | undefined {
+	return parseSidebarWidth(readConfigFile(join(agentDir, "subagents.json"))?.sidebarWidth);
+}
+
+export function saveSidebarWidth(value: number, agentDir = getAgentDir()): void {
+	const sidebarWidth = parseSidebarWidth(value);
+	if (sidebarWidth === undefined) return;
+	const targetPath = join(agentDir, "subagents.json");
+	try {
+		const existing = readConfigFile(targetPath);
+		if ((!existing && existsSync(targetPath)) || existing?.sidebarWidth === sidebarWidth) return;
+		atomicWriteConfig({ targetPath, content: `${JSON.stringify({ ...existing, sidebarWidth }, null, 2)}\n` });
+	} catch {
+		// Resizing still works when the config file is read-only.
+	}
 }
 
 export interface LoadConfigOptions {

@@ -18,6 +18,7 @@ import {
 	type ViewportTUI,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { loadSidebarWidth, MAX_WIDTH_RATIO, MIN_WIDTH_RATIO, saveSidebarWidth } from "./config.ts";
 import type { SubagentCoordinator } from "./coordinator.ts";
 import { truncateInline } from "./storage.ts";
 import { isTerminalStatus, type OwnerContext, type SubagentId, type SubagentRecord } from "./types.ts";
@@ -47,8 +48,6 @@ const LAVENDER_BG = `\x1b[48;2;${LAVENDER_RGB.join(";")}m`;
 const DARK_INK = "\x1b[38;2;15;20;32m";
 const CLOSE_HOVER_BRIGHTNESS = 0.85;
 const DEFAULT_WIDTH_RATIO = 0.36;
-const MIN_WIDTH_RATIO = 0.22;
-const MAX_WIDTH_RATIO = 0.72;
 const WIDTH_STEP = 0.04;
 const CONTROLS_WIDTH = 7;
 const MIN_PILL_WIDTH = 12;
@@ -56,9 +55,33 @@ const MAX_PILL_WIDTH = 24;
 const ANIM_DURATION_MS = 110;
 const ANIM_STEP_MS = 16;
 const SLOW_FRAME_MS = 40;
+const DRAG_SETTLE_MS = 140;
+const MIN_CENTER_COLS = 20;
+export const SIDEBAR_DOCK_SYMBOL = Symbol.for("pi-plugins:sidebar-dock:v1");
+
+export interface SidebarDockPeer {
+	readonly side: "left" | "right";
+	visibleCols(): number;
+	reservedCols(): number;
+	baseWidth?(): number;
+	isFocused(): boolean;
+	isOpen(): boolean;
+	sidebarComponent(): Component | undefined;
+	splitRoot(): Component | undefined;
+	getBase?(): Component | undefined;
+	setBase?(next: Component): void;
+	onPeerChange(): void;
+	clearHover(): boolean;
+}
+
+export interface SidebarDockRegistry {
+	left?: SidebarDockPeer;
+	right?: SidebarDockPeer;
+}
 
 type SwitcherTarget = typeof MAIN_SENTINEL | SubagentId;
 type Viewport = ViewportTUI & {
+	[SIDEBAR_DOCK_SYMBOL]?: SidebarDockRegistry;
 	layoutRoot?: Component;
 	getFocusedComponent?(): Component | null;
 	resolveFakeCursors?: (lines: string[]) => string[];
@@ -90,6 +113,14 @@ type HoverTarget =
 	| { kind: "tab"; index: number }
 	| { kind: "close"; index: number }
 	| { kind: "row"; target: SwitcherTarget };
+
+interface FilteredList {
+	listVersion: number;
+	query: string;
+	targets: SwitcherTarget[];
+	rows: { record: SubagentRecord; activity?: string }[];
+	rowIndex: Map<SubagentId, number>;
+}
 
 interface OpenSubagentTab {
 	id: SubagentId;
@@ -132,11 +163,26 @@ function dimLine(line: string): string {
 	return !line || line.startsWith("\x1b_G") || line.startsWith("\x1b]1337;") ? line : `\x1b[2m${line.replace(SGR, dimSgr)}\x1b[22m`;
 }
 
-function dimRightPane(line: string, splitX: number, totalWidth: number): string {
-	if (splitX <= 0 || splitX >= totalWidth || !line || line.startsWith("\x1b_G") || line.startsWith("\x1b]1337;")) return line;
+function dimCenter(line: string, splitX: number, rightLimit: number, columns: number): string {
+	if (splitX <= 0 || splitX >= rightLimit || !line || line.startsWith("\x1b_G") || line.startsWith("\x1b]1337;")) return line;
 	const left = sliceByColumn(line, 0, splitX, true);
-	const right = sliceByColumn(line, splitX, Math.max(0, totalWidth - splitX), true);
-	return `${left}${" ".repeat(Math.max(0, splitX - visibleWidth(left)))}\x1b[0m${dimLine(right)}`;
+	const center = sliceByColumn(line, splitX, rightLimit - splitX, true);
+	const dimmed = `${left}${" ".repeat(Math.max(0, splitX - visibleWidth(left)))}\x1b[0m${dimLine(center)}`;
+	if (rightLimit === columns) return dimmed;
+	const right = sliceByColumn(line, rightLimit, columns - rightLimit, true);
+	return `${dimmed}${" ".repeat(Math.max(0, rightLimit - splitX - visibleWidth(center)))}\x1b[0m${right}`;
+}
+
+function dimRows(rows: string[], cache: Map<string, string>, dim: (line: string) => string): string[] {
+	if (cache.size > rows.length * 3) cache.clear();
+	return rows.map((row) => {
+		let result = cache.get(row);
+		if (result === undefined) {
+			result = dim(row);
+			cache.set(row, result);
+		}
+		return result;
+	});
 }
 
 function wrapAnsi(start: string, text: string, end: string, restoreOnFg: boolean): string {
@@ -265,10 +311,11 @@ function layoutChildren(root: Component): Component[] {
 	return Array.isArray(children) ? children.filter(isComponent) : [];
 }
 
-function findFocusable(root: Component): Component | null {
+function findFocusable(root: Component, exclude?: Component): Component | null {
+	if (root === exclude) return null;
 	const children = layoutChildren(root);
 	for (let i = children.length - 1; i >= 0; i -= 1) {
-		const found = findFocusable(children[i]);
+		const found = findFocusable(children[i], exclude);
 		if (found) return found;
 	}
 	return "focused" in root && typeof root.focused === "boolean" && typeof root.handleInput === "function" ? root : null;
@@ -301,9 +348,11 @@ function replaceComponentInAncestors(root: Component, target: Component, replace
 	return false;
 }
 
-function widthBounds(columns: number): { min: number; max: number } {
-	const min = Math.max(12, Math.min(Math.max(20, Math.ceil(columns * MIN_WIDTH_RATIO)), Math.floor(columns / 2)));
-	return { min, max: Math.max(min, Math.min(columns - 12, Math.floor(columns * MAX_WIDTH_RATIO))) };
+function widthBounds(columns: number, rightReserved: number): { min: number; max: number } {
+	const remaining = Math.max(0, columns - rightReserved);
+	const limit = Math.min(Math.max(0, remaining - 1), Math.max(12, remaining - MIN_CENTER_COLS));
+	const min = Math.min(limit, Math.max(12, Math.min(Math.max(20, Math.ceil(columns * MIN_WIDTH_RATIO)), Math.floor(columns / 2))));
+	return { min, max: Math.max(min, Math.min(limit, Math.floor(columns * MAX_WIDTH_RATIO))) };
 }
 
 function statusRightLabel(rec: SubagentRecord, now: number): string {
@@ -339,6 +388,7 @@ export class LeftSplitRoot extends HStack {
 	private readonly geometry: () => LeftSplitGeometry;
 	private readonly onRightMove: () => boolean;
 	private readonly onRightPress: () => void;
+	private readonly rightLimit: () => number;
 	private readonly onLayout: () => void;
 
 	constructor(options: {
@@ -347,6 +397,7 @@ export class LeftSplitRoot extends HStack {
 		geometry: () => LeftSplitGeometry;
 		onRightMove: () => boolean;
 		onRightPress: () => void;
+		rightLimit?: () => number;
 		onLayout: () => void;
 	}) {
 		super([
@@ -358,7 +409,15 @@ export class LeftSplitRoot extends HStack {
 		this.geometry = options.geometry;
 		this.onRightMove = options.onRightMove;
 		this.onRightPress = options.onRightPress;
+		this.rightLimit = options.rightLimit ?? (() => this.geometry().columns);
 		this.onLayout = options.onLayout;
+	}
+
+	override render(_width: number): string[] {
+		// An outer HStack measures height via render(). Its default measurement
+		// would wrap both children at the outer width before layout paints them.
+		this.onLayout();
+		return [...this.base.render(this.geometry().base)];
 	}
 
 	[LAYOUT_NODE_SYMBOL](): { type: "hstack"; entries: object[]; gap: number; align: "stretch" } {
@@ -384,7 +443,7 @@ export class LeftSplitRoot extends HStack {
 				target: { component: this, originX: 0, originY: 0, width: event.width, height: event.height },
 			};
 		}
-		if (event.type === "press" && event.button === "left") this.onRightPress();
+		if (event.type === "press" && event.button === "left" && event.screenX < this.rightLimit()) this.onRightPress();
 		return undefined;
 	}
 }
@@ -394,6 +453,8 @@ export interface SubagentsSidebarOptions {
 	rootOwner: Extract<OwnerContext, { kind: "root" }>;
 	theme: Theme;
 	rows: () => number;
+	paneWidth?: () => number;
+	clearPeerHover?: () => boolean;
 	getMainSummary: () => MainSessionSummary;
 	requestRender: () => void;
 	blurToMain: () => void;
@@ -416,13 +477,15 @@ export class SubagentsSidebar implements Component, Focusable {
 	private listScrollTop = 0;
 	private bodyTopY = 2;
 	private lastRenderedWidth = 40;
+	private clipOffset = 0;
+	private readonly dimmedRows = new Map<string, string>();
 	private hover: HoverTarget | undefined;
 	private draggingBorder = false;
 	private readonly ticker: SpinnerTicker;
 	private notice: string | undefined;
 	private disposed = false;
 	private unsubscribe: (() => void) | undefined;
-	private cachedFiltered: { listVersion: number; query: string; records: SubagentRecord[] } | undefined;
+	private cachedFiltered: FilteredList | undefined;
 	private cachedTabBar: { key: string; line: string; regions: BarRegion[] } | undefined;
 	private cachedHintRow: { key: string; line: string } | undefined;
 	private readonly markdownTheme: MarkdownTheme;
@@ -461,8 +524,23 @@ export class SubagentsSidebar implements Component, Focusable {
 	}
 
 	private syncTimer(): void {
-		const { running, waiting, queued } = this.options.coordinator.getActiveCounts();
-		this.ticker.sync(running + waiting + queued > 0);
+		const { coordinator } = this.options;
+		const tab = this.activeTab;
+		if (tab) {
+			const status = coordinator.store.get(tab.id)?.status;
+			this.ticker.sync(status === "running" || status === "waiting" || status === "queued", status === "running" ? 120 : 1000);
+			return;
+		}
+		const { running, waiting, queued } = coordinator.getActiveCounts();
+		const spinning = running > 0 || !this.options.getMainSummary().idle;
+		this.ticker.sync(spinning || waiting + queued > 0, spinning ? 120 : 1000);
+	}
+
+	private selectView(index: number): void {
+		this.showingList = index < 0;
+		if (!this.showingList) this.activeTabIndex = index;
+		this.syncTimer();
+		this.options.requestRender();
 	}
 
 	dispose(): void {
@@ -487,9 +565,8 @@ export class SubagentsSidebar implements Component, Focusable {
 	}
 
 	showList(): void {
-		this.showingList = true;
 		this.notice = undefined;
-		this.options.requestRender();
+		this.selectView(-1);
 	}
 
 	openSubagentTab(id: SubagentId, startComposing = false): void {
@@ -511,10 +588,9 @@ export class SubagentsSidebar implements Component, Focusable {
 			});
 			this.activeTabIndex = this.tabs.length - 1;
 		}
-		this.showingList = false;
 		this.selectedTarget = id;
 		this.notice = undefined;
-		this.options.requestRender();
+		this.selectView(this.activeTabIndex);
 	}
 
 	closeTab(index = this.activeTabIndex): void {
@@ -526,14 +602,15 @@ export class SubagentsSidebar implements Component, Focusable {
 		} else if (index <= this.activeTabIndex) {
 			this.activeTabIndex = Math.max(0, this.activeTabIndex - 1);
 		}
+		this.syncTimer();
 		this.options.requestRender();
 	}
 
-	private filteredRecords(): SubagentRecord[] {
+	private filteredList(): FilteredList {
 		const listVersion = this.options.coordinator.getListVersion();
 		const q = this.filterQuery.trim().toLowerCase();
 		if (this.cachedFiltered && this.cachedFiltered.listVersion === listVersion && this.cachedFiltered.query === q) {
-			return this.cachedFiltered.records;
+			return this.cachedFiltered;
 		}
 		const all = sortTreeOrder(this.options.coordinator.list());
 		const records = q
@@ -545,8 +622,20 @@ export class SubagentsSidebar implements Component, Focusable {
 						rec.status.toLowerCase().includes(q),
 				)
 			: all;
-		this.cachedFiltered = { listVersion, query: q, records };
-		return records;
+		const targets: SwitcherTarget[] = [MAIN_SENTINEL];
+		const rows: FilteredList["rows"] = [];
+		const rowIndex = new Map<SubagentId, number>();
+		for (const record of records) {
+			targets.push(record.id);
+			rowIndex.set(record.id, rows.length);
+			rows.push({ record });
+			if (!isTerminalStatus(record.status)) {
+				const activity = activeActivityFor(this.options.coordinator, record);
+				if (activity) rows.push({ record, activity });
+			}
+		}
+		this.cachedFiltered = { listVersion, query: q, targets, rows, rowIndex };
+		return this.cachedFiltered;
 	}
 
 	private runAction(promise: Promise<string>): void {
@@ -582,14 +671,10 @@ export class SubagentsSidebar implements Component, Focusable {
 		if (matchesKey(data, "alt+a")) return this.showingList ? this.options.closePane() : this.showList();
 		if (matchesKey(data, "ctrl+w")) return this.showingList ? this.options.closePane() : this.closeTab();
 		if ((matchesKey(data, "alt+[") || matchesKey(data, "ctrl+pageUp")) && this.tabs.length > 0) {
-			this.showingList = false;
-			this.activeTabIndex = (this.activeTabIndex - 1 + this.tabs.length) % this.tabs.length;
-			return this.options.requestRender();
+			return this.selectView((this.activeTabIndex - 1 + this.tabs.length) % this.tabs.length);
 		}
 		if ((matchesKey(data, "alt+]") || matchesKey(data, "ctrl+pageDown")) && this.tabs.length > 0) {
-			this.showingList = false;
-			this.activeTabIndex = (this.activeTabIndex + 1) % this.tabs.length;
-			return this.options.requestRender();
+			return this.selectView((this.activeTabIndex + 1) % this.tabs.length);
 		}
 		if (this.showingList) this.handleListInput(data);
 		else if (tab) this.handleTabInput(tab, data);
@@ -619,7 +704,7 @@ export class SubagentsSidebar implements Component, Focusable {
 	}
 
 	private handleListInput(data: string): void {
-		const targets: SwitcherTarget[] = [MAIN_SENTINEL, ...this.filteredRecords().map((r) => r.id)];
+		const { targets } = this.filteredList();
 		const idx = Math.max(0, targets.indexOf(this.selectedTarget));
 		this.selectedTarget = targets[idx] ?? MAIN_SENTINEL;
 		const key = decodeShortcutKey(data);
@@ -629,10 +714,7 @@ export class SubagentsSidebar implements Component, Focusable {
 				this.filterQuery = "";
 				return this.options.requestRender();
 			}
-			if (this.tabs.length > 0) {
-				this.showingList = false;
-				return this.options.requestRender();
-			}
+			if (this.tabs.length > 0) return this.selectView(this.activeTabIndex);
 			return this.options.closePane();
 		}
 		if (matchesKey(data, "shift+left")) return this.options.closePane();
@@ -729,7 +811,7 @@ export class SubagentsSidebar implements Component, Focusable {
 	}
 
 	private hoverAt(x: number, y: number): HoverTarget | undefined {
-		if (x >= this.lastRenderedWidth - 1) return "border";
+		if (x >= this.lastRenderedWidth + this.clipOffset - 1) return "border";
 		if (y === 0) {
 			const region = this.regions.find((c) => x >= c.from && x < c.to);
 			if (!region) return undefined;
@@ -746,10 +828,11 @@ export class SubagentsSidebar implements Component, Focusable {
 		const isRightBorder = event.x >= this.lastRenderedWidth - 1;
 		switch (event.type) {
 			case "move": {
-				const next = this.hoverAt(event.x, event.y);
+				const cleared = this.options.clearPeerHover?.() ?? false;
+				const next = this.hoverAt(event.x + this.clipOffset, event.y);
 				const changed = !sameHover(this.hover, next);
 				this.hover = next;
-				return { handled: true, render: changed };
+				return { handled: true, render: changed || cleared };
 			}
 			case "wheel": {
 				if (!event.wheelDelta) return undefined;
@@ -758,7 +841,7 @@ export class SubagentsSidebar implements Component, Focusable {
 					this.scrollTabBy(tab, event.wheelDelta > 0 ? 3 : -3);
 					return { handled: true, render: true };
 				}
-				const targets: SwitcherTarget[] = [MAIN_SENTINEL, ...this.filteredRecords().map((r) => r.id)];
+				const { targets } = this.filteredList();
 				const idx = Math.max(0, targets.indexOf(this.selectedTarget));
 				this.selectedTarget = targets[Math.max(0, Math.min(targets.length - 1, idx + (event.wheelDelta > 0 ? 1 : -1)))];
 				return { handled: true, render: true };
@@ -780,20 +863,19 @@ export class SubagentsSidebar implements Component, Focusable {
 			case "click": {
 				if (event.button !== "left") return undefined;
 				if (event.y === 0) {
-					const region = this.regions.find((c) => event.x >= c.from && event.x < c.to);
+					const x = event.x + this.clipOffset;
+					const region = this.regions.find((c) => x >= c.from && x < c.to);
 					if (region) {
 						if (region.action.kind === "tab") {
-							this.showingList = false;
-							this.activeTabIndex = region.action.index;
+							this.selectView(region.action.index);
 						} else if (region.action.kind === "close") {
 							this.closeTab(region.action.index);
 						} else if (region.action.kind === "list") {
-							if (this.showingList && this.tabs.length > 0) this.showingList = false;
+							if (this.showingList && this.tabs.length > 0) this.selectView(this.activeTabIndex);
 							else this.showList();
 						} else {
 							this.options.closePane();
 						}
-						this.options.requestRender();
 					}
 					return { handled: true, render: true };
 				}
@@ -900,10 +982,9 @@ export class SubagentsSidebar implements Component, Focusable {
 	}
 
 	private renderListBody(width: number, height: number): string[] {
-		const { theme, coordinator } = this.options;
-		const records = this.filteredRecords();
-		const targets: SwitcherTarget[] = [MAIN_SENTINEL, ...records.map((r) => r.id)];
-		if (!targets.includes(this.selectedTarget)) this.selectedTarget = MAIN_SENTINEL;
+		const { theme } = this.options;
+		const list = this.filteredList();
+		if (this.selectedTarget !== MAIN_SENTINEL && !list.rowIndex.has(this.selectedTarget)) this.selectedTarget = MAIN_SENTINEL;
 
 		const header = this.filterQuery
 			? [theme.bold("Subagents"), theme.fg("accent", `> ${this.filterQuery}█`), ""]
@@ -913,7 +994,6 @@ export class SubagentsSidebar implements Component, Focusable {
 		const rows: string[] = [];
 		const rowTargets: Array<SwitcherTarget | undefined> = [];
 		const now = Date.now();
-		let selectedRowIndex = 0;
 
 		const pushItem = (item: {
 			target: SwitcherTarget;
@@ -924,7 +1004,6 @@ export class SubagentsSidebar implements Component, Focusable {
 			indent: string;
 		}) => {
 			const selected = this.selectedTarget === item.target;
-			if (selected) selectedRowIndex = rows.length;
 			const hovered = !selected && typeof this.hover === "object" && this.hover.kind === "row" && this.hover.target === item.target;
 			const prefix = selected ? "› " : "  ";
 			const rightClipped = truncateToWidth(item.right, Math.max(1, Math.floor(width / 2)), "…");
@@ -958,44 +1037,50 @@ export class SubagentsSidebar implements Component, Focusable {
 			indent: "",
 		});
 
-		rows.push("", theme.fg("dim", `Subagents  ${records.length}`), "");
+		rows.push("", theme.fg("dim", `Subagents  ${list.rowIndex.size}`), "");
 		rowTargets.push(undefined, undefined, undefined);
-
-		if (records.length === 0) {
+		if (list.rows.length === 0) {
 			rows.push(theme.fg("dim", this.filterQuery ? "  No matching subagents" : "  No subagents yet"));
 			rowTargets.push(undefined);
-		} else {
-			for (const rec of records) {
-				const indent = rec.depth > 1 ? "  ".repeat(rec.depth - 1) : "";
-				pushItem({
-					target: rec.id,
-					left: rec.agent ? `${rec.id} (${rec.agent})` : rec.id,
-					right: statusRightLabel(rec, now),
-					glyphColor: statusColor(rec.status),
-					glyph: statusGlyph(rec.status, this.ticker.frame),
-					indent,
-				});
-				if (!isTerminalStatus(rec.status)) {
-					const activity = activeActivityFor(coordinator, rec);
-					if (activity) {
-						const subText = theme.fg("dim", `    ${indent}└─ ${truncateInline(activity, Math.max(8, width - 10))}`);
-						const subHovered =
-							this.selectedTarget !== rec.id && typeof this.hover === "object" && this.hover.kind === "row" && this.hover.target === rec.id;
-						rows.push(subHovered ? this.fullBar(subText, width, "userMessageBg") : truncateToWidth(subText, width));
-						rowTargets.push(rec.id);
-					}
-				}
-			}
 		}
 
+		// Scroll by display row so an activity line stays attached to its agent.
+		// Format only the visible slice, even for sessions with many finished agents.
 		const listHeight = Math.max(1, height - header.length);
-		const maxScroll = Math.max(0, rows.length - listHeight);
-		if (selectedRowIndex < this.listScrollTop) this.listScrollTop = selectedRowIndex;
-		else if (selectedRowIndex >= this.listScrollTop + listHeight) this.listScrollTop = selectedRowIndex - listHeight + 1;
-		this.listScrollTop = Math.max(0, Math.min(this.listScrollTop, maxScroll));
-
-		this.listRowTargets = rowTargets.slice(this.listScrollTop, this.listScrollTop + listHeight);
-		const clippedRows = rows.slice(this.listScrollTop, this.listScrollTop + listHeight);
+		const firstAgent = rows.length;
+		const selected = this.selectedTarget === MAIN_SENTINEL ? 0 : firstAgent + (list.rowIndex.get(this.selectedTarget) ?? 0);
+		const maxScroll = Math.max(0, firstAgent + list.rows.length - listHeight);
+		this.listScrollTop = Math.min(maxScroll, selected, Math.max(this.listScrollTop, selected - listHeight + 1));
+		const start = Math.max(0, this.listScrollTop - firstAgent);
+		const end = Math.min(list.rows.length, this.listScrollTop + listHeight - firstAgent);
+		let spinning = !main.idle && this.listScrollTop === 0;
+		let pending = false;
+		for (let i = start; i < end; i += 1) {
+			const { record: rec, activity } = list.rows[i];
+			const indent = rec.depth > 1 ? "  ".repeat(rec.depth - 1) : "";
+			if (activity) {
+				const subText = theme.fg("dim", `    ${indent}└─ ${truncateInline(activity, Math.max(8, width - 10))}`);
+				const subHovered =
+					this.selectedTarget !== rec.id && typeof this.hover === "object" && this.hover.kind === "row" && this.hover.target === rec.id;
+				rows.push(subHovered ? this.fullBar(subText, width, "userMessageBg") : truncateToWidth(subText, width));
+				rowTargets.push(rec.id);
+				continue;
+			}
+			spinning ||= rec.status === "running";
+			pending ||= rec.status === "waiting" || rec.status === "queued";
+			pushItem({
+				target: rec.id,
+				left: rec.agent ? `${rec.id} (${rec.agent})` : rec.id,
+				right: statusRightLabel(rec, now),
+				glyphColor: statusColor(rec.status),
+				glyph: statusGlyph(rec.status, this.ticker.frame),
+				indent,
+			});
+		}
+		this.ticker.sync(spinning || pending, spinning ? 120 : 1000);
+		const offset = Math.min(this.listScrollTop, firstAgent);
+		this.listRowTargets = rowTargets.slice(offset, offset + listHeight);
+		const clippedRows = rows.slice(offset, offset + listHeight);
 		while (clippedRows.length < listHeight) clippedRows.push("");
 		return [...header, ...clippedRows].slice(0, height);
 	}
@@ -1077,15 +1162,28 @@ export class SubagentsSidebar implements Component, Focusable {
 				changed = true;
 			}
 		}
-		if (changed && this.tabs.length === 0) {
+		if (!changed) return;
+		if (this.tabs.length === 0) {
 			this.activeTabIndex = -1;
 			this.showingList = true;
 		}
+		this.syncTimer();
 	}
 
 	render(width: number): string[] {
-		const w = Math.max(1, width);
-		this.lastRenderedWidth = w;
+		this.lastRenderedWidth = Math.max(1, width);
+		const pane = Math.max(this.lastRenderedWidth, this.options.paneWidth?.() ?? 0);
+		this.clipOffset = pane - this.lastRenderedWidth;
+		const rows = this.renderPane(pane);
+		const styled = this.hasFocus ? rows : dimRows(rows, this.dimmedRows, dimLine);
+		if (!this.clipOffset) return styled;
+		return styled.map((line) => {
+			const clipped = sliceByColumn(line, this.clipOffset, width, true);
+			return " ".repeat(Math.max(0, width - visibleWidth(clipped))) + clipped;
+		});
+	}
+
+	private renderPane(w: number): string[] {
 		const { theme } = this.options;
 		const height = Math.max(3, this.options.rows());
 		const borderAccent = this.hover === "border" || this.draggingBorder;
@@ -1095,7 +1193,7 @@ export class SubagentsSidebar implements Component, Focusable {
 			this.listRowTargets = [];
 			const narrowRow = truncateToWidth(`${" ".repeat(Math.max(0, w - 1))}${border}`, w);
 			const rows = Array.from({ length: height }, () => narrowRow);
-			return this.hasFocus ? rows : rows.map(dimLine);
+			return rows;
 		}
 		this.pruneMissingTabs();
 		const inner = Math.max(1, w - 3);
@@ -1152,7 +1250,7 @@ export class SubagentsSidebar implements Component, Focusable {
 		while (rows.length < height - 1) rows.push(emptyFramed);
 		rows.length = height - 1;
 		rows.push(hintRow);
-		return this.hasFocus ? rows : rows.map(dimLine);
+		return rows;
 	}
 }
 
@@ -1175,7 +1273,26 @@ export class SubagentsSidebarController {
 	private readonly getSessionName: () => string | undefined;
 	private readonly onOpenStateChange?: (open: boolean) => void;
 
-	private widthRatio = DEFAULT_WIDTH_RATIO;
+	private readonly peer: SidebarDockPeer = {
+		side: "left",
+		visibleCols: () => this.split?.geometry.sidebar ?? 0,
+		reservedCols: () => {
+			if (!this.split) return 0;
+			const cols = this.tui.terminal.columns;
+			const desired = Math.max(12, Math.min(Math.floor(cols * MAX_WIDTH_RATIO), Math.round(cols * this.widthRatio)));
+			return this.split.geometry.columns === cols ? Math.min(this.split.geometry.pane, desired) : desired;
+		},
+		baseWidth: () => this.split?.geometry.base ?? this.tui.terminal.columns,
+		isFocused: () => this.sidebar?.focused ?? false,
+		isOpen: () => this.isOpen,
+		sidebarComponent: () => this.sidebar,
+		splitRoot: () => this.split?.root,
+		getBase: () => this.split?.base,
+		onPeerChange: () => this.syncWithContainer(),
+		clearHover: () => this.sidebar?.clearHover() ?? false,
+	};
+
+	private widthRatio: number;
 	private sidebar: SubagentsSidebar | undefined;
 	private split:
 		| { root: LeftSplitRoot; base: Component; returnFocus: Component | null; geometry: LeftSplitGeometry }
@@ -1183,15 +1300,21 @@ export class SubagentsSidebarController {
 	private originalResolveFakeCursors: ((lines: string[]) => string[]) | undefined;
 	private wrappedResolveFakeCursors: ((lines: string[]) => string[]) | undefined;
 	private animTimer: ReturnType<typeof setTimeout> | undefined;
+	private dragTimer: ReturnType<typeof setTimeout> | undefined;
 	private closing = false;
 	private disposed = false;
 	private frameStart: number | undefined;
 	private frameMs = 0;
+	private reflowMs = 0;
+	private renderedBase: number | undefined;
+	private readonly dimmedRows = new Map<string, string>();
+	private dimKey = "";
 
 	constructor(options: SidebarControllerOptions) {
 		const viewport = getViewport(options.tui);
 		if (!viewport) throw new Error("SubagentsSidebarController requires a fullscreen viewport TUI.");
 		this.tui = viewport;
+		this.widthRatio = loadSidebarWidth(options.coordinator.agentDir) ?? DEFAULT_WIDTH_RATIO;
 		this.theme = options.theme;
 		this.coordinator = options.coordinator;
 		this.rootOwner = options.rootOwner;
@@ -1205,9 +1328,17 @@ export class SubagentsSidebarController {
 		return this.split !== undefined && this.sidebar !== undefined;
 	}
 
+	private get dock(): SidebarDockRegistry {
+		return this.tui[SIDEBAR_DOCK_SYMBOL] ??= {};
+	}
+
 	private isRootMounted(): boolean {
 		const root = getLayoutRoot(this.tui);
-		return this.split !== undefined && root !== undefined && containsComponent(root, this.split.root);
+		if (!root || !this.split) return false;
+		if (root === this.split.root) return true;
+		const right = this.dock.right;
+		if (right?.getBase?.() === this.split.root && right.splitRoot() === root) return true;
+		return containsComponent(root, this.split.root);
 	}
 
 	private hookDimming(): void {
@@ -1216,15 +1347,28 @@ export class SubagentsSidebarController {
 		this.originalResolveFakeCursors = this.tui.resolveFakeCursors;
 		const wrapper = (lines: string[]) => {
 			const resolved = original(lines);
-			if (this.disposed) return resolved;
+			const start = this.frameStart;
+			if (this.disposed || start === undefined || !this.split) return resolved;
+			this.frameStart = undefined;
+			const frame = this.split.geometry;
 			let out = resolved;
-			if (this.frameStart !== undefined && this.split && this.sidebar?.focused && this.isRootMounted()) {
-				const { columns, sidebar: splitX } = this.split.geometry;
-				out = resolved.map((line) => dimRightPane(line, splitX, columns));
+			if (this.sidebar?.focused && this.isRootMounted()) {
+				const columns = this.tui.terminal.columns;
+				const right = this.dock.right;
+				const limit = right?.isOpen() ? columns - right.visibleCols() : columns;
+				const key = `${frame.sidebar}|${limit}|${columns}`;
+				if (key !== this.dimKey) {
+					this.dimKey = key;
+					this.dimmedRows.clear();
+				}
+				out = dimRows(resolved, this.dimmedRows, (line) => dimCenter(line, frame.sidebar, limit, columns));
 			}
-			if (this.frameStart !== undefined) {
-				this.frameMs = performance.now() - this.frameStart;
-				this.frameStart = undefined;
+			const elapsed = performance.now() - start;
+			if (frame.base !== this.renderedBase) {
+				this.renderedBase = frame.base;
+				this.reflowMs = elapsed;
+			} else {
+				this.frameMs = elapsed;
 			}
 			return out;
 		};
@@ -1232,78 +1376,169 @@ export class SubagentsSidebarController {
 		this.tui.resolveFakeCursors = wrapper;
 	}
 
-	private targetCols(): number {
-		const columns = this.tui.terminal.columns;
-		const { min, max } = widthBounds(columns);
-		return Math.max(min, Math.min(max, Math.round(columns * this.widthRatio)));
+	private availableCols(): number {
+		const right = this.dock.right;
+		const root = this.split?.root;
+		if (right?.baseWidth && root) {
+			const outer = right.splitRoot();
+			if (right.getBase?.() === root || (outer && containsComponent(outer, root))) {
+				return Math.max(1, right.baseWidth());
+			}
+		}
+		return this.tui.terminal.columns;
 	}
 
-	private settled(cols: number): LeftSplitGeometry {
-		const columns = this.tui.terminal.columns;
-		const sidebar = Math.max(12, Math.min(Math.max(12, columns - 12), Math.round(cols)));
+	private clampCols(cols: number): number {
+		const { min, max } = widthBounds(this.tui.terminal.columns, this.dock.right?.reservedCols() ?? 0);
+		return Math.max(min, Math.min(max, Math.round(cols)));
+	}
+
+	private targetCols(): number {
+		return this.clampCols(this.tui.terminal.columns * this.widthRatio);
+	}
+
+	private settled(cols: number, columns = this.availableCols()): LeftSplitGeometry {
+		const sidebar = Math.min(cols, Math.max(0, columns - 1));
 		return { columns, sidebar, base: Math.max(1, columns - sidebar), pane: sidebar };
 	}
 
 	private currentGeometry(): LeftSplitGeometry {
 		if (!this.split) return this.settled(this.targetCols());
-		if (this.split.geometry.columns !== this.tui.terminal.columns) {
-			this.cancelAnimation();
-			this.split.geometry = this.settled(this.targetCols());
-		}
+		const columns = this.availableCols();
+		if (this.split.geometry.columns !== columns) this.syncWithContainer(columns);
 		return this.split.geometry;
 	}
 
-	private cancelAnimation(): void {
-		if (this.animTimer) {
-			clearTimeout(this.animTimer);
-			this.animTimer = undefined;
+	private syncWithContainer(columns = this.availableCols()): void {
+		if (!this.split) return;
+		const current = this.split.geometry;
+		const target = this.settled(this.targetCols(), columns);
+		if (this.closing || this.animTimer) {
+			const sidebar = Math.min(current.sidebar, columns - 1);
+			const pane = this.closing ? current.pane : Math.max(sidebar, target.sidebar);
+			const base = Math.max(1, current.base + columns - current.columns);
+			this.setGeometry({ columns, sidebar, pane, base });
+		} else if (this.dragTimer) {
+			this.setGeometry({ ...target, base: current.base });
+		} else {
+			this.setGeometry(target);
 		}
 	}
 
+	private cancelAnimation(): void {
+		if (this.animTimer) clearTimeout(this.animTimer);
+		this.animTimer = undefined;
+		if (this.dragTimer) clearTimeout(this.dragTimer);
+		this.dragTimer = undefined;
+	}
+
 	private setGeometry(next: LeftSplitGeometry): void {
-		if (!this.split || !this.isRootMounted()) return;
+		if (!this.split) return;
 		const g = this.split.geometry;
-		if (g.columns === next.columns && g.sidebar === next.sidebar && g.base === next.base) return;
+		if (g.columns === next.columns && g.sidebar === next.sidebar && g.base === next.base && g.pane === next.pane) return;
 		this.split.geometry = next;
 		this.tui.requestRender();
 	}
 
-	private animateWidth(fromCols: number, toCols: number, onDone?: () => void): void {
+	private animateWidth(): void {
 		this.cancelAnimation();
-		if (!this.split || !this.isRootMounted() || Math.abs(toCols - fromCols) <= 2 || this.frameMs > SLOW_FRAME_MS) {
-			this.setGeometry(this.settled(toCols));
-			onDone?.();
-			return;
-		}
-		const started = performance.now();
-		const step = () => {
-			this.animTimer = undefined;
-			if (!this.split || !this.isRootMounted()) return onDone?.();
-			const t = Math.min(1, (performance.now() - started) / ANIM_DURATION_MS);
-			if (t >= 1 || this.frameMs > SLOW_FRAME_MS) {
-				this.setGeometry(this.settled(toCols));
-				return onDone?.();
+		if (!this.split) return;
+		const from = this.split.geometry;
+		const target = () => this.settled(this.closing ? 0 : this.targetCols());
+		const to = target();
+		const finish = () => {
+			if (this.closing) this.unmount();
+			else {
+				this.setGeometry(target());
+				this.dock.right?.onPeerChange();
 			}
-			this.setGeometry(this.settled(Math.round(fromCols + (toCols - fromCols) * (1 - (1 - t) ** 3))));
-			this.animTimer = setTimeout(step, ANIM_STEP_MS);
+		};
+		if (Math.abs(to.sidebar - from.sidebar) <= 2 || this.frameMs > SLOW_FRAME_MS) return finish();
+
+		// Grow the chat before the slide or shrink it after the slide. During
+		// the slide the viewport clips the extra columns of both panes.
+		const base = Math.max(from.base, to.base);
+		const pane = Math.max(from.pane, from.sidebar, to.sidebar);
+		this.setGeometry({ ...from, base, pane });
+		let waits = 0;
+		let started: number | undefined = to.base > from.base ? undefined : performance.now();
+		const schedule = (delay: number) => {
+			this.animTimer = setTimeout(step, delay);
 			this.animTimer.unref?.();
 		};
-		this.animTimer = setTimeout(step, 0);
-		this.animTimer.unref?.();
+		const step = () => {
+			this.animTimer = undefined;
+			if (!this.split || !this.isRootMounted()) return this.unmount();
+			const frame = this.split.geometry;
+			if (started === undefined && this.wrappedResolveFakeCursors && this.renderedBase !== frame.base && waits++ < 30) {
+				return schedule(8);
+			}
+			const now = performance.now();
+			started ??= now;
+			const t = Math.min(1, (now - started) / ANIM_DURATION_MS);
+			if (t >= 1 || this.frameMs > SLOW_FRAME_MS) return finish();
+			const end = this.closing ? 0 : this.targetCols();
+			const sidebar = Math.round(from.sidebar + (end - from.sidebar) * (1 - (1 - t) ** 3));
+			this.setGeometry({ ...frame, sidebar: Math.min(frame.columns - 1, Math.max(1, sidebar)) });
+			schedule(ANIM_STEP_MS);
+		};
+		schedule(ANIM_STEP_MS);
+	}
+
+	private resizeBy(step: number): void {
+		if (!this.split || this.closing) return;
+		const total = Math.max(1, this.tui.terminal.columns);
+		const { min, max } = widthBounds(total, this.dock.right?.reservedCols() ?? 0);
+		const current = Math.max(min / total, Math.min(max / total, this.widthRatio));
+		this.widthRatio = clampWidthRatio(Math.max(min / total, Math.min(max / total, current + step * WIDTH_STEP)));
+		saveSidebarWidth(this.widthRatio, this.coordinator.agentDir);
+		this.animateWidth();
+	}
+
+	private dragTo(screenX: number): void {
+		if (!this.split || this.closing) return;
+		this.cancelAnimation();
+		const cols = this.clampCols(screenX + 1);
+		this.widthRatio = clampWidthRatio(cols / Math.max(1, this.tui.terminal.columns));
+		const next = this.settled(cols);
+		if (this.reflowMs > 12) {
+			this.dragTimer = setTimeout(() => {
+				this.dragTimer = undefined;
+				this.setGeometry(this.settled(this.targetCols()));
+			}, DRAG_SETTLE_MS);
+			this.dragTimer.unref?.();
+			next.base = this.split.geometry.base;
+		}
+		this.setGeometry(next);
+		this.dock.right?.onPeerChange();
+	}
+
+	private dragEnd(): void {
+		if (!this.split || this.closing) return;
+		this.cancelAnimation();
+		this.setGeometry(this.settled(this.targetCols()));
+		saveSidebarWidth(this.widthRatio, this.coordinator.agentDir);
+		this.dock.right?.onPeerChange();
 	}
 
 	private focusSidebar(): void {
 		if (!this.sidebar) return;
 		const current = this.tui.getFocusedComponent?.() ?? null;
-		if (current && current !== this.sidebar && this.split) this.split.returnFocus = current;
+		if (this.split && current && current !== this.sidebar && current !== this.dock.right?.sidebarComponent()) {
+			this.split.returnFocus = current;
+		}
 		this.tui.setFocus(this.sidebar);
 		this.tui.requestRender();
 	}
 
 	private blurToMain(): void {
-		const target = this.split?.returnFocus ?? (this.split ? findFocusable(this.split.base) : null);
-		if (target) this.tui.setFocus(target);
-		else if (this.sidebar) this.sidebar.focused = false;
+		if (!this.split) return;
+		const { returnFocus, base } = this.split;
+		const right = this.dock.right?.sidebarComponent();
+		const target = returnFocus && returnFocus !== this.sidebar && returnFocus !== right
+			? returnFocus
+			: findFocusable(base, right);
+		this.tui.setFocus(target);
 		this.tui.requestRender();
 	}
 
@@ -1311,16 +1546,18 @@ export class SubagentsSidebarController {
 		if (this.split && this.sidebar && this.isRootMounted()) {
 			const wasClosing = this.closing;
 			this.closing = false;
-			if (wasClosing) {
-				this.cancelAnimation();
-				this.animateWidth(this.split.geometry.sidebar, this.targetCols());
-			}
+			if (wasClosing) this.animateWidth();
 			this.focusSidebar();
 			return true;
 		}
 		this.unmount();
-		const base = getLayoutRoot(this.tui);
-		if (!base) return false;
+		const layoutRoot = getLayoutRoot(this.tui);
+		if (!layoutRoot || this.disposed) return false;
+		const right = this.dock.right;
+		const outer = right?.splitRoot();
+		const inner = outer && right?.setBase && containsComponent(layoutRoot, outer) ? right.getBase?.() : undefined;
+		const nested = isComponent(inner);
+		const base = nested ? inner : layoutRoot;
 
 		const sidebar = new SubagentsSidebar({
 			coordinator: this.coordinator,
@@ -1339,52 +1576,44 @@ export class SubagentsSidebarController {
 			requestRender: () => this.tui.requestRender(),
 			blurToMain: () => this.blurToMain(),
 			closePane: () => this.close(),
-			resizeBy: (step) => {
-				const from = this.split?.geometry.sidebar ?? this.targetCols();
-				this.widthRatio = clampWidthRatio(this.widthRatio + step * WIDTH_STEP);
-				this.animateWidth(from, this.targetCols());
-			},
-			dragTo: (screenX) => {
-				this.cancelAnimation();
-				const columns = this.tui.terminal.columns;
-				const { min, max } = widthBounds(columns);
-				const cols = Math.max(min, Math.min(max, screenX + 1));
-				this.widthRatio = clampWidthRatio(cols / columns);
-				this.setGeometry(this.settled(cols));
-			},
-			dragEnd: () => {
-				if (this.split) this.setGeometry(this.settled(this.split.geometry.sidebar));
-			},
+			paneWidth: () => this.split?.geometry.pane ?? 0,
+			clearPeerHover: () => this.dock.right?.clearHover() ?? false,
+			resizeBy: (step) => this.resizeBy(step),
+			dragTo: (screenX) => this.dragTo(screenX),
+			dragEnd: () => this.dragEnd(),
 		});
 
-		const target = this.targetCols();
-		const initialGeometry = this.settled(Math.min(target, 16));
+		const columns = Math.max(1, (nested ? right?.baseWidth?.() : undefined) ?? this.tui.terminal.columns);
+		const target = this.settled(this.targetCols(), columns);
 		const root = new LeftSplitRoot({
 			sidebar,
 			base,
 			geometry: () => this.currentGeometry(),
 			onRightMove: () => sidebar.clearHover(),
+			rightLimit: () => this.tui.terminal.columns - (this.dock.right?.visibleCols() ?? 0),
 			onRightPress: () => {
 				if (sidebar.focused) this.blurToMain();
 			},
 			onLayout: () => {
-				this.frameStart = performance.now();
+				this.frameStart ??= performance.now();
 			},
 		});
 
-		const currentFocus = this.tui.getFocusedComponent?.() ?? null;
 		this.closing = false;
 		this.sidebar = sidebar;
 		this.split = {
 			root,
 			base,
-			returnFocus: currentFocus !== sidebar ? currentFocus : null,
-			geometry: initialGeometry,
+			returnFocus: null,
+			geometry: { columns, sidebar: Math.min(2, target.sidebar), base: columns, pane: target.sidebar },
 		};
-		this.tui.setLayoutRoot(root);
+		if (nested && right?.setBase) right.setBase(root);
+		else this.tui.setLayoutRoot(root);
+		this.dock.left = this.peer;
 		this.focusSidebar();
 		this.onOpenStateChange?.(true);
-		this.animateWidth(initialGeometry.sidebar, target);
+		this.animateWidth();
+		right?.onPeerChange();
 		return true;
 	}
 
@@ -1403,12 +1632,10 @@ export class SubagentsSidebarController {
 	}
 
 	close(): void {
-		if (!this.split) return;
+		if (!this.split || this.closing) return;
 		this.closing = true;
-		this.blurToMain();
-		this.animateWidth(this.split.geometry.sidebar, 12, () => {
-			if (this.closing) this.unmount();
-		});
+		if (this.sidebar?.focused) this.blurToMain();
+		this.animateWidth();
 	}
 
 	private unmount(): void {
@@ -1416,16 +1643,20 @@ export class SubagentsSidebarController {
 		this.cancelAnimation();
 		const split = this.split;
 		const sidebar = this.sidebar;
+		if (!split || !sidebar) return;
+		if (this.tui.getFocusedComponent?.() === sidebar || sidebar.focused) this.blurToMain();
+		const currentRoot = getLayoutRoot(this.tui);
+		const right = this.dock.right;
+		if (right?.getBase?.() === split.root) right.setBase?.(split.base);
+		else if (currentRoot === split.root) this.tui.setLayoutRoot(split.base);
+		else if (currentRoot) replaceComponentInAncestors(currentRoot, split.root, split.base);
 		this.split = undefined;
 		this.sidebar = undefined;
-		if (!split || !sidebar) return;
-		const currentRoot = getLayoutRoot(this.tui);
-		if (currentRoot === split.root) this.tui.setLayoutRoot(split.base);
-		else if (currentRoot) replaceComponentInAncestors(currentRoot, split.root, split.base);
-		if (this.tui.getFocusedComponent?.() === sidebar || sidebar.focused) {
-			const target = split.returnFocus ?? findFocusable(split.base);
-			if (target) this.tui.setFocus(target);
-		}
+		this.frameStart = undefined;
+		this.renderedBase = undefined;
+		this.dimmedRows.clear();
+		if (this.dock.left === this.peer) this.dock.left = undefined;
+		right?.onPeerChange();
 		sidebar.dispose();
 		this.onOpenStateChange?.(false);
 		this.tui.requestRender();

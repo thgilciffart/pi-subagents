@@ -221,6 +221,7 @@ export function statusGlyph(status: SubagentStatus, frameIndex = 0): string {
 
 export class SpinnerTicker {
 	private currentFrame = 0;
+	private intervalMs = 0;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private disposed = false;
 	private readonly onTick: () => void;
@@ -233,27 +234,24 @@ export class SpinnerTicker {
 		return this.currentFrame;
 	}
 
-	sync(active: boolean): void {
-		if (this.disposed) return;
-		if (active && !this.timer) {
-			this.timer = setInterval(() => {
-				if (this.disposed) return;
-				this.currentFrame = (this.currentFrame + 1) % SPINNER_FRAMES.length;
-				this.onTick();
-			}, 120);
-			this.timer.unref?.();
-		} else if (!active && this.timer) {
-			clearInterval(this.timer);
-			this.timer = undefined;
-		}
+	sync(active: boolean, intervalMs = 120): void {
+		const next = active ? intervalMs : 0;
+		if (this.disposed || this.intervalMs === next) return;
+		if (this.timer) clearInterval(this.timer);
+		this.timer = undefined;
+		this.intervalMs = next;
+		if (!next) return;
+		this.timer = setInterval(() => {
+			if (this.disposed) return;
+			this.currentFrame = (this.currentFrame + 1) % SPINNER_FRAMES.length;
+			this.onTick();
+		}, next);
+		this.timer.unref?.();
 	}
 
 	dispose(): void {
+		this.sync(false);
 		this.disposed = true;
-		if (this.timer) {
-			clearInterval(this.timer);
-			this.timer = undefined;
-		}
 	}
 }
 
@@ -611,7 +609,7 @@ export class SubagentWidgetComponent implements Component {
 
 	private syncTimer(): void {
 		const { running, waiting, queued } = this.coordinator.getActiveCounts();
-		this.ticker.sync(running + waiting + queued > 0);
+		this.ticker.sync(running + waiting + queued > 0, running ? 120 : 1000);
 	}
 
 	dispose(): void {
@@ -738,7 +736,7 @@ export class SubagentViewerComponent implements Component {
 
 	private syncTimer(): void {
 		const { running, waiting, queued } = this.coordinator.getActiveCounts();
-		this.ticker.sync(running + waiting + queued > 0);
+		this.ticker.sync(running + waiting + queued > 0, running ? 120 : 1000);
 	}
 
 	dispose(): void {
