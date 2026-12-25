@@ -1,6 +1,6 @@
 {
   "name": "@thgilciffart/pi-subagents",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Background subagents for Pi with nesting, steering, waiting, and saved chats",
   "type": "module",
   "license": "MIT",
