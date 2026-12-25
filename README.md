@@ -10,10 +10,10 @@ Install the package with Pi and run `/reload`.
 pi install npm:@thgilciffart/pi-subagents
 ```
 
-To test a local checkout without installing it, pass `index.ts` with `-e`.
+To install the latest commit from Git instead of npm, use the GitHub URL.
 
 ```sh
-pi -e ./index.ts
+pi install git:github.com/thgilciffart/pi-subagents
 ```
 
 ## How it works
