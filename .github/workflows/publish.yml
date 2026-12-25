@@ -48,12 +48,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.release-please.outputs.tag_name || github.event.release.tag_name || github.ref }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      # Bun does not yet support npm OIDC trusted publishing, so npm 11 handles the final upload.
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org/
       # Node 22 bundles npm 10. Trusted publishing requires npm 11.5.1 or later.
       - run: npm install --global npm@11
-      - run: npm ci
-      # prepublishOnly runs type checking and tests before publication.
+      # prepublishOnly runs type checking and tests with Bun before publication.
       - run: npm publish --access public

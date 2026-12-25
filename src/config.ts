@@ -1,82 +1,162 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile, copyFile, unlink, rmdir } from 'node:fs/promises';
-import { constants } from 'node:fs';
-import { dirname } from 'node:path';
-import { THINKING_LEVELS, type Thinking, type Isolation, type ContextMode } from './agents.ts';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type Static, Type } from "typebox";
+import { Value } from "typebox/value";
+import type { SubagentsConfig } from "./types.ts";
 
-export type SubagentSettings = {
-  maxConcurrent: number;
-  maxDepth: number;
-  indicatorPosition: 'footer-right' | 'status';
-  maxTurns: number;
-  timeoutSeconds: number;
-  model: string;
-  isolation: Isolation;
-  context: ContextMode;
-  thinking: Thinking | 'current';
-}
-export const DEFAULT_SUBAGENT_SETTINGS: Readonly<SubagentSettings> = {
-  maxConcurrent: 4, maxDepth: 3, indicatorPosition: 'footer-right', maxTurns: 20, timeoutSeconds: 300, model: 'current', thinking: 'current', isolation: 'shared', context: 'fresh',
+export const MAX_CONCURRENCY_LIMIT = 64;
+export const MAX_DEPTH_LIMIT = 8;
+
+export const DEFAULT_CONFIG: SubagentsConfig = {
+	maxConcurrency: 8,
+	maxDepth: 2,
 };
 
-export function validateSubagentSettings(value: unknown): SubagentSettings {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Subagent settings must be a JSON object.');
-  const settings = { ...DEFAULT_SUBAGENT_SETTINGS, ...value } as SubagentSettings;
-  for (const [key, max] of [['maxDepth', 8], ['maxConcurrent', 16], ['maxTurns', 100], ['timeoutSeconds', 3600]] as const) {
-    if (!Number.isInteger(settings[key]) || settings[key] < 1 || settings[key] > max) throw new Error(`${key} must be an integer from 1 to ${max}.`);
-  }
-  if (typeof settings.model !== 'string' || (settings.model !== 'current' && !/^[^/\s]+\/\S+$/.test(settings.model))) throw new Error('model must be current or provider/model-id.');
-  if (settings.thinking !== 'current' && !THINKING_LEVELS.includes(settings.thinking)) throw new Error(`thinking must be current or ${THINKING_LEVELS.join(', ')}.`);
-  if (settings.isolation !== 'shared' && settings.isolation !== 'worktree') throw new Error('isolation must be shared or worktree.');
-  if (settings.context !== 'fresh' && settings.context !== 'fork') throw new Error('context must be fresh or fork.');
-  if (settings.indicatorPosition !== 'footer-right' && settings.indicatorPosition !== 'status') throw new Error('indicatorPosition must be footer-right or status.');
-  return { indicatorPosition: settings.indicatorPosition, maxDepth: settings.maxDepth, context: settings.context, isolation: settings.isolation, maxConcurrent: settings.maxConcurrent, maxTurns: settings.maxTurns, timeoutSeconds: settings.timeoutSeconds, model: settings.model, thinking: settings.thinking };
+export type ConfigScope = "global" | "project";
+
+const ConfigFileSchema = Type.Object(
+	{
+		maxConcurrency: Type.Optional(Type.Unknown()),
+		maxDepth: Type.Optional(Type.Unknown()),
+	},
+	{ additionalProperties: true },
+);
+
+export function parseBoundedInt(value: unknown, max: number): number | undefined {
+	if (typeof value === "number") {
+		return Number.isSafeInteger(value) && value >= 1 && value <= max ? value : undefined;
+	}
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (!/^\d{1,4}$/.test(trimmed)) return undefined;
+		const parsed = Number.parseInt(trimmed, 10);
+		return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= max ? parsed : undefined;
+	}
+	return undefined;
 }
 
-export async function readSubagentSettings(path: string): Promise<SubagentSettings> {
-  try { return validateSubagentSettings(JSON.parse(await readFile(path, 'utf8'))); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ...DEFAULT_SUBAGENT_SETTINGS };
-    throw error;
-  }
+type ConfigFileData = Static<typeof ConfigFileSchema>;
+
+function readConfigFile(path: string): ConfigFileData | undefined {
+	if (!existsSync(path)) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		return Value.Check(ConfigFileSchema, parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
-/** Preserve valid fields in a damaged file without writing until the user applies a change. */
-export async function editableSubagentSettings(path: string): Promise<{ settings: SubagentSettings; warning?: string }> {
-  let value: unknown;
-  try { value = JSON.parse(await readFile(path, 'utf8')); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { settings: { ...DEFAULT_SUBAGENT_SETTINGS } };
-    if (!(error instanceof SyntaxError)) throw error;
-    return { settings: { ...DEFAULT_SUBAGENT_SETTINGS }, warning: 'Settings contain invalid JSON. Defaults are shown; apply a change or choose Save settings to repair the file.' };
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { settings: { ...DEFAULT_SUBAGENT_SETTINGS }, warning: 'Settings must be an object. Save the displayed values to repair the file.' };
-  const settings = { ...DEFAULT_SUBAGENT_SETTINGS }, invalid: string[] = [];
-  for (const key of Object.keys(settings) as (keyof SubagentSettings)[]) {
-    if (!Object.hasOwn(value, key)) continue;
-    try { Object.assign(settings, { [key]: validateSubagentSettings({ [key]: (value as Record<string, unknown>)[key] })[key] }); }
-    catch { invalid.push(key); }
-  }
-  return { settings, ...(invalid.length ? { warning: `Invalid values replaced with defaults: ${invalid.join(', ')}. Choose Save settings to repair the file.` } : {}) };
+function atomicWriteConfig(options: { targetPath: string; content: string }): void {
+	const dir = dirname(options.targetPath);
+	if (!existsSync(dir)) {
+		mkdirSync(dir, { recursive: true });
+	}
+	const tempPath = `${options.targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+	let fd: number | undefined;
+	try {
+		fd = openSync(tempPath, "wx", 0o600);
+		writeSync(fd, options.content, undefined, "utf8");
+		fsyncSync(fd);
+		closeSync(fd);
+		fd = undefined;
+		renameSync(tempPath, options.targetPath);
+	} catch (err) {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+		if (existsSync(tempPath)) {
+			try {
+				unlinkSync(tempPath);
+			} catch {}
+		}
+		throw err;
+	}
 }
 
-export async function writeSubagentSettings(path: string, value: unknown): Promise<void> {
-  const settings = validateSubagentSettings(value);
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
-    await rename(temporary, path);
-  } finally { await rm(temporary, { force: true }); }
+export function getConfigPath(options: {
+	scope: ConfigScope;
+	cwd: string;
+	agentDir?: string;
+}): string {
+	const agentDir = options.agentDir ?? getAgentDir();
+	return options.scope === "project"
+		? join(options.cwd, ".pi", "subagents.json")
+		: join(agentDir, "subagents.json");
 }
 
-/** Move legacy settings without replacing an existing configuration. */
-export async function migrateSubagentSettings(legacy: string, path: string): Promise<void> {
-  try { await copyFile(legacy, path, constants.COPYFILE_EXCL); }
-  catch (error) {
-    if (['ENOENT', 'EEXIST'].includes((error as NodeJS.ErrnoException).code!)) return;
-    throw error;
-  }
-  await unlink(legacy);
-  await rmdir(dirname(legacy)).catch(error => { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; });
+export interface LoadConfigOptions {
+	cwd: string;
+	agentDir?: string;
+	projectTrusted?: boolean;
+	override?: Partial<SubagentsConfig>;
+}
+
+export function loadConfig(options: LoadConfigOptions): SubagentsConfig {
+	const agentDir = options.agentDir ?? getAgentDir();
+	const globalCfg = readConfigFile(getConfigPath({ scope: "global", cwd: options.cwd, agentDir }));
+	const projectCfg =
+		options.projectTrusted === false
+			? undefined
+			: readConfigFile(getConfigPath({ scope: "project", cwd: options.cwd, agentDir }));
+
+	const maxConcurrency =
+		parseBoundedInt(options.override?.maxConcurrency, MAX_CONCURRENCY_LIMIT) ??
+		parseBoundedInt(process.env.PI_SUBAGENTS_MAX_CONCURRENCY, MAX_CONCURRENCY_LIMIT) ??
+		parseBoundedInt(projectCfg?.maxConcurrency, MAX_CONCURRENCY_LIMIT) ??
+		parseBoundedInt(globalCfg?.maxConcurrency, MAX_CONCURRENCY_LIMIT) ??
+		DEFAULT_CONFIG.maxConcurrency;
+
+	const maxDepth =
+		parseBoundedInt(options.override?.maxDepth, MAX_DEPTH_LIMIT) ??
+		parseBoundedInt(process.env.PI_SUBAGENTS_MAX_DEPTH, MAX_DEPTH_LIMIT) ??
+		parseBoundedInt(projectCfg?.maxDepth, MAX_DEPTH_LIMIT) ??
+		parseBoundedInt(globalCfg?.maxDepth, MAX_DEPTH_LIMIT) ??
+		DEFAULT_CONFIG.maxDepth;
+
+	return { maxConcurrency, maxDepth };
+}
+
+export interface SaveConfigOptions {
+	scope: ConfigScope;
+	cwd: string;
+	agentDir?: string;
+	patch: Partial<SubagentsConfig>;
+}
+
+export function saveConfig(options: SaveConfigOptions): { path: string; saved: Partial<SubagentsConfig> } {
+	const path = getConfigPath({
+		scope: options.scope,
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+	});
+	const existing = readConfigFile(path) ?? {};
+	const next: ConfigFileData = { ...existing };
+
+	if (options.patch.maxConcurrency !== undefined) {
+		const valid = parseBoundedInt(options.patch.maxConcurrency, MAX_CONCURRENCY_LIMIT);
+		if (valid === undefined) {
+			throw new Error(`maxConcurrency must be an integer between 1 and ${MAX_CONCURRENCY_LIMIT}.`);
+		}
+		next.maxConcurrency = valid;
+	}
+	if (options.patch.maxDepth !== undefined) {
+		const valid = parseBoundedInt(options.patch.maxDepth, MAX_DEPTH_LIMIT);
+		if (valid === undefined) {
+			throw new Error(`maxDepth must be an integer between 1 and ${MAX_DEPTH_LIMIT}.`);
+		}
+		next.maxDepth = valid;
+	}
+
+	atomicWriteConfig({ targetPath: path, content: `${JSON.stringify(next, null, 2)}\n` });
+	return {
+		path,
+		saved: {
+			maxConcurrency: parseBoundedInt(next.maxConcurrency, MAX_CONCURRENCY_LIMIT),
+			maxDepth: parseBoundedInt(next.maxDepth, MAX_DEPTH_LIMIT),
+		},
+	};
 }

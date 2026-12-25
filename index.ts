@@ -1,4 +1,10 @@
-export { default } from './src/index.ts';
-
-export { registerChildHook, CAPABILITIES_EVENT } from './src/capabilities.ts';
-export type { ChildHook, ChildHookContext, ChildLifecycleContext, CapabilityRequest } from './src/capabilities.ts';
+export { createSubagentsExtension, default, type SubagentsExtensionOptions } from "./src/index.ts";
+export type { ChildResourceContext, ChildResourceFactory, ChildResources } from "./src/coordinator.ts";
+export type {
+	AgentDefinition,
+	ParentSessionId,
+	SubagentId,
+	SubagentRecord,
+	SubagentsConfig,
+	SubagentStatus,
+} from "./src/types.ts";

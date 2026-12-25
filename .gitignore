@@ -2,3 +2,7 @@ node_modules/
 coverage/
 *.tgz
 .pi/subagents/
+.subagents/
+*.jsonl
+.env
+.env.*
